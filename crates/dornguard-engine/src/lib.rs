@@ -181,7 +181,7 @@ pub async fn check_builtin(
             rules: &format_rules,
             ..request
         };
-        let mut result = format::check(format_request, settings);
+        let mut result = format::check(format_request, settings, partial);
         format_request.mark_incomplete(&mut result);
         outcome.merge(result);
     }

@@ -4,13 +4,19 @@ use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
-use dornguard_config::{ControlSpacing, FileFormat, FormatConfig, IndentStyle, LineEnding, Rule};
+use dornguard_config::{
+    ControlSpacing, FileFormat, FormatConfig, IndentStyle, LineEnding, PartialParsingPolicy, Rule,
+};
 use dornguard_core::{Diagnostic, EngineName, Outcome, SourceEdit, SourceLanguage, fingerprint};
 use tree_sitter::{Node, Parser};
 
 use crate::{Request, display_path, engine_failure, fail};
 
-pub fn check(request: Request<'_>, settings: &FormatConfig) -> Outcome {
+pub fn check(
+    request: Request<'_>,
+    settings: &FormatConfig,
+    policy: &PartialParsingPolicy,
+) -> Outcome {
     let mut outcome = Outcome::default();
     let mut parser = Parser::new();
     let rules: BTreeMap<&str, &Rule> = request
@@ -59,9 +65,14 @@ pub fn check(request: Request<'_>, settings: &FormatConfig) -> Outcome {
         let root = tree.root_node();
         let partial = root.has_error() && line_rules.len() < rules.len();
         if partial {
+            let tolerated = !request.required && policy.tolerates(file);
             let mut failure = engine_failure(
                 EngineName::Builtin,
-                "Source syntax prevented a complete formatting check",
+                if tolerated {
+                    "Source syntax prevented a complete formatting check. Findings for this file are incomplete."
+                } else {
+                    "Source syntax prevented a complete formatting check. If the file is valid and the parser is wrong, list it in partial_parsing_files with a reason, or set partial_parsing: warning."
+                },
             );
             failure.path = Some(display_path(file));
             failure.error_type = Some("PartialParsing".to_owned());
@@ -72,7 +83,11 @@ pub fn check(request: Request<'_>, settings: &FormatConfig) -> Outcome {
                     .copied()
                     .filter(|id| !line_rules.contains_key(id)),
             );
-            outcome.failures.push(failure);
+            if tolerated {
+                outcome.analysis_warnings.push(failure);
+            } else {
+                outcome.failures.push(failure);
+            }
         } else {
             outcome.scanned_files.insert(file.clone());
         }

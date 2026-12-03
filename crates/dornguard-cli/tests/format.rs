@@ -153,6 +153,54 @@ fn malformed_sources_report_partial_formatting_and_keep_line_diagnostics() {
 }
 
 #[test]
+fn listed_files_turn_partial_formatting_into_a_warning() {
+    let project = project("class Example {}\n");
+    let root = project.path();
+    // The Kotlin grammar rejects an empty collection literal.
+    fs::write(
+        root.join("src/Tags.kt"),
+        "annotation class Tags(val values: Array<String> = [])\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".dornguard.yml"),
+        "version: 1\nprofiles: [format]\nrules: {format.indentation: {enabled: true}}\n",
+    )
+    .unwrap();
+    let failed = report(check(root).output().unwrap(), 3);
+    let message = failed["failures"][0]["message"].as_str().unwrap();
+    assert!(message.contains("partial_parsing_files"), "{failed}");
+
+    fs::write(
+        root.join(".dornguard.yml"),
+        "version: 1\nprofiles: [format]\nrules: {format.indentation: {enabled: true}}\npartial_parsing_files:\n  - path: src/Tags.kt\n    reason: Grammar rejects empty collection literals\n",
+    )
+    .unwrap();
+    let tolerated = report(check(root).output().unwrap(), 0);
+    assert_eq!(
+        tolerated["failures"].as_array().unwrap().len(),
+        0,
+        "{tolerated}"
+    );
+    assert_eq!(tolerated["complete"], false);
+    let warning = &tolerated["analysis_warnings"][0];
+    assert_eq!(warning["error_type"], "PartialParsing", "{tolerated}");
+    assert_eq!(warning["path"], "src/Tags.kt");
+
+    // Line rules still run on the listed file.
+    fs::write(
+        root.join("src/Tags.kt"),
+        "annotation class Tags(val values: Array<String> = [])",
+    )
+    .unwrap();
+    let line = report(check(root).output().unwrap(), 1);
+    assert_eq!(
+        line["diagnostics"][0]["rule_id"], "format.final-newline",
+        "{line}"
+    );
+}
+
+#[test]
 fn format_edits_are_byte_ranges_tied_to_the_exact_source() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
