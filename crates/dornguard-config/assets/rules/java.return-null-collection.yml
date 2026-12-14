@@ -14,7 +14,9 @@ guidance:
     A method whose return type declares null with @Nullable on its outermost
     type, such as `@Nullable List<String>` or `String @Nullable []`.
     `@Nullable String[]` marks only the elements nullable and stays
-    reported.
+    reported. A method that returns `byte[]` or `char[]`, because the array is
+    one value, such as encoded bytes, an address or a password, and an empty
+    one is a different valid value; `int[]` and `byte[][]` stay reported.
   bad: |-
     List<String> names() {
         if (!loaded) return null;

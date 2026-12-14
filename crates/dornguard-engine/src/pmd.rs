@@ -148,9 +148,12 @@ const RETURN_EMPTY_COLLECTION: &str =
 // A return type whose outermost type is annotated @Nullable, such as `@Nullable List<T>` or
 // `String @Nullable []`, declares null as a result. `@Nullable String[]` marks only the
 // elements nullable, so it stays reported.
-const NULLABLE_RETURN_TYPE: &str = concat!(
+// A `byte[]` or `char[]` result is one value, such as encoded bytes, an address or a password,
+// not a list of items: an empty one is a different valid value, so null is the only "no result".
+const NULL_RESULT_RETURN_TYPE: &str = concat!(
     "ancestor::MethodDeclaration[1][(ArrayType and ",
     "ArrayType/ArrayDimensions/ArrayTypeDim[1]/Annotation[@SimpleName = 'Nullable']) ",
+    "or ArrayType[@ArrayDepth = 1]/PrimitiveType[@Kind = ('byte', 'char')] ",
     "or (not(ArrayType) and (ModifierList/Annotation[@SimpleName = 'Nullable'] ",
     "or ClassType/Annotation[@SimpleName = 'Nullable']))]"
 );
@@ -277,9 +280,10 @@ async fn scan(request: Request<'_>, settings: &Pmd<'_>, outcome: &mut Outcome) -
                     ))
                 },
             )),
-            RETURN_NULL_COLLECTION_RULE => {
-                Some((RETURN_EMPTY_COLLECTION, Cow::Borrowed(NULLABLE_RETURN_TYPE)))
-            }
+            RETURN_NULL_COLLECTION_RULE => Some((
+                RETURN_EMPTY_COLLECTION,
+                Cow::Borrowed(NULL_RESULT_RETURN_TYPE),
+            )),
             STRING_REFERENCE_RULE => Some((
                 USE_EQUALS_TO_COMPARE_STRINGS,
                 Cow::Borrowed(RETURNED_INSTANCE_IDENTITY),

@@ -1188,7 +1188,7 @@ try {
 A method that returns a collection or array returns null.
 
 - Reports: `return null` in a method that returns a collection, map or array, as reported by PMD.
-- Not reported: A method whose return type declares null with @Nullable on its outermost type, such as `@Nullable List<String>` or `String @Nullable []`. `@Nullable String[]` marks only the elements nullable and stays reported.
+- Not reported: A method whose return type declares null with @Nullable on its outermost type, such as `@Nullable List<String>` or `String @Nullable []`. `@Nullable String[]` marks only the elements nullable and stays reported. A method that returns `byte[]` or `char[]`, because the array is one value, such as encoded bytes, an address or a password, and an empty one is a different valid value; `int[]` and `byte[][]` stay reported.
 - Fix: Return an empty collection or array, such as List.of() or new String[0], so callers need no null check.
 - Suppression: When null means something different from empty to existing callers, such as 'not loaded'; say so in the reason, and prefer Optional for new code.
 
