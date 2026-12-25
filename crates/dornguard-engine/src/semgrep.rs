@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
 use crate::java_names::JavaNames;
@@ -82,39 +82,36 @@ impl Semgrep {
             self.partial_policy.clone()
         };
         for batch in request.files.chunk_by(budgeted_batch()) {
-            let mut scan = command(EngineName::Semgrep, request.root)?;
-            scan.args([
-                "scan",
-                "--json",
-                "--metrics=off",
-                "--no-rewrite-rule-ids",
-                "--disable-version-check",
-                "--no-git-ignore",
-                "--disable-nosem",
-                "--oss-only",
-                "--no-error",
-                "--strict",
-                "--quiet",
-                "--config",
-            ])
-            .arg(configs.path())
-            .arg("--")
-            .args(batch);
-            let output = run_command(EngineName::Semgrep, &mut scan, deadline).await?;
+            let output = scan(request.root, configs.path(), batch, deadline).await?;
             let first_failure = outcome.failures.len();
             let first_warning = outcome.analysis_warnings.len();
-            normalize(
-                &output,
-                request.root,
-                batch,
-                &rules,
-                &mut sanitized,
-                &Tolerance {
-                    thymeleaf: warn_on_thymeleaf_partial,
-                    policy: &partial_policy,
-                },
-                outcome,
-            );
+            match parse_scan(&output) {
+                Ok(mut parsed) => {
+                    let mut failed = (!output.status.success()).then_some(output.status);
+                    reparse_literal_markup(
+                        request.root,
+                        configs.path(),
+                        &mut parsed,
+                        &mut failed,
+                        deadline,
+                    )
+                    .await?;
+                    normalize(
+                        parsed,
+                        failed,
+                        request.root,
+                        batch,
+                        &rules,
+                        &mut sanitized,
+                        &Tolerance {
+                            thymeleaf: warn_on_thymeleaf_partial,
+                            policy: &partial_policy,
+                        },
+                        outcome,
+                    );
+                }
+                Err(message) => fail(outcome, EngineName::Semgrep, message),
+            }
             for failure in outcome.failures[first_failure..]
                 .iter_mut()
                 .chain(&mut outcome.analysis_warnings[first_warning..])
@@ -124,6 +121,258 @@ impl Semgrep {
         }
         Ok(())
     }
+}
+
+async fn scan(root: &Path, configs: &Path, files: &[PathBuf], deadline: Instant) -> Result<Output> {
+    let mut scan = command(EngineName::Semgrep, root)?;
+    scan.args([
+        "scan",
+        "--json",
+        "--metrics=off",
+        "--no-rewrite-rule-ids",
+        "--disable-version-check",
+        "--no-git-ignore",
+        "--disable-nosem",
+        "--oss-only",
+        "--no-error",
+        "--strict",
+        "--quiet",
+        "--config",
+    ])
+    .arg(configs)
+    .arg("--")
+    .args(files);
+    run_command(EngineName::Semgrep, &mut scan, deadline).await
+}
+
+/// How many times one batch is parsed again after masking literal markup. The first pass
+/// masks all of it, so a later pass only handles a stop at something that looks like a
+/// character reference, one per file.
+const LITERAL_MARKUP_PASSES: usize = 3;
+
+/// Semgrep's HTML parser stops at a `>` or `&` in text, which HTML allows, so the rest of
+/// the file goes unchecked. With many of them on one line it rejects the whole file. Parse
+/// a copy with those bytes blanked out instead, keeping every offset, line and column.
+async fn reparse_literal_markup(
+    root: &Path,
+    configs: &Path,
+    scan_result: &mut Scan,
+    failed: &mut Option<ExitStatus>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut sources = BTreeMap::<PathBuf, Vec<u8>>::new();
+    let mut files = mask_literal_markup(root, &scan_result.errors, &mut sources);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let copies = tempfile::tempdir()
+        .into_diagnostic()
+        .wrap_err("Could not create a directory for HTML copies")?;
+    for _ in 0..LITERAL_MARKUP_PASSES {
+        if files.is_empty() {
+            break;
+        }
+        for path in &files {
+            let copy = copies.path().join(path);
+            if let Some(parent) = copy.parent() {
+                std::fs::create_dir_all(parent)
+                    .into_diagnostic()
+                    .wrap_err("Could not create a directory for HTML copies")?;
+            }
+            std::fs::write(&copy, &sources[path])
+                .into_diagnostic()
+                .wrap_err("Could not write an HTML copy")?;
+        }
+        let batch: Vec<PathBuf> = files.iter().cloned().collect();
+        let output = scan(copies.path(), configs, &batch, deadline).await?;
+        // Keep the first result if the copy cannot be read; it reports the original stop.
+        let Ok(retry) = parse_scan(&output) else {
+            break;
+        };
+        // The earlier exit status came from the parsing errors this pass replaces, so
+        // only this pass's status can still mean a failed scan.
+        *failed = (!output.status.success()).then_some(output.status);
+        let in_retried =
+            |path: &Path| relative_path(root, path).is_some_and(|path| files.contains(&path));
+        scan_result
+            .errors
+            .retain(|error| !error.path.as_deref().is_some_and(in_retried));
+        scan_result
+            .results
+            .retain(|finding| !in_retried(&finding.path));
+        scan_result.paths.scanned.retain(|path| !in_retried(path));
+        files = mask_literal_markup(root, &retry.errors, &mut sources);
+        scan_result.errors.extend(retry.errors);
+        scan_result.results.extend(retry.results);
+        scan_result.paths.scanned.extend(retry.paths.scanned);
+        if scan_result.skipped_rules.is_empty() {
+            scan_result.skipped_rules = retry.skipped_rules;
+        }
+    }
+    Ok(())
+}
+
+/// Blank out the literal markup of each HTML file that failed to parse because of it, and
+/// return the files whose text changed. `sources` keeps the masked text between passes.
+fn mask_literal_markup(
+    root: &Path,
+    errors: &[ScanError],
+    sources: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> BTreeSet<PathBuf> {
+    let mut masked = BTreeSet::new();
+    for error in errors {
+        let kind = error_kind(error);
+        // Semgrep rejects a file as a whole with a "Syntax error" that has no position.
+        if !matches!(kind, "PartialParsing" | "Syntax error") {
+            continue;
+        }
+        let Some(path) = error
+            .path
+            .as_deref()
+            .and_then(|path| relative_path(root, path))
+        else {
+            continue;
+        };
+        if !matches!(
+            SourceLanguage::of(&path),
+            Some(SourceLanguage::Html | SourceLanguage::Template)
+        ) {
+            continue;
+        }
+        if !sources.contains_key(&path) {
+            let Ok(text) = std::fs::read(root.join(&path)) else {
+                continue;
+            };
+            sources.insert(path.clone(), text);
+        }
+        let Some(text) = sources.get_mut(&path) else {
+            continue;
+        };
+        let mut literals = literal_markup(text);
+        let stop = if kind == "PartialParsing" {
+            let stop = partial_position(&error.kind)
+                .and_then(|(line, column)| byte_offset(text, line, column))
+                .filter(|stop| literals.contains(stop));
+            if stop.is_none() {
+                continue;
+            }
+            stop
+        } else {
+            None
+        };
+        literals.retain(|&offset| Some(offset) == stop || !character_reference(&text[offset..]));
+        if literals.is_empty() {
+            continue;
+        }
+        for offset in literals {
+            text[offset] = b' ';
+        }
+        masked.insert(path);
+    }
+    masked
+}
+
+/// The byte offset of a 1-based line and UTF-8 byte column.
+fn byte_offset(text: &[u8], line: u64, column: u64) -> Option<usize> {
+    let line = usize::try_from(line.checked_sub(1)?).ok()?;
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    let mut start = 0;
+    for _ in 0..line {
+        start += text[start..].iter().position(|&byte| byte == b'\n')? + 1;
+    }
+    let offset = start.checked_add(column)?;
+    (offset < text.len() && !text[start..offset].contains(&b'\n')).then_some(offset)
+}
+
+/// Whether `text` starts with a character reference such as `&amp;` or `&#39;`.
+fn character_reference(text: &[u8]) -> bool {
+    text.strip_prefix(b"&").is_some_and(|rest| {
+        let name = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'#')
+            .count();
+        name > 0 && rest.get(name) == Some(&b';')
+    })
+}
+
+/// Elements whose content is not markup, so a `>` or `&` in them is not text.
+const RAW_ELEMENTS: [&[u8]; 6] = [
+    b"script",
+    b"style",
+    b"iframe",
+    b"xmp",
+    b"noembed",
+    b"noframes",
+];
+
+/// The byte offsets of every `>` and `&` in text, outside tags, comments, attribute values
+/// and raw elements such as `<script>`.
+fn literal_markup(text: &[u8]) -> BTreeSet<usize> {
+    let find = |from: usize, needle: &[u8]| {
+        text[from..]
+            .windows(needle.len())
+            .position(|window| window.eq_ignore_ascii_case(needle))
+            .map(|index| from + index)
+    };
+    let mut literals = BTreeSet::new();
+    let mut at = 0;
+    while at < text.len() {
+        match text[at] {
+            b'>' | b'&' => {
+                literals.insert(at);
+                at += 1;
+            }
+            b'<' if text[at..].starts_with(b"<!--") => {
+                let Some(end) = find(at + 4, b"-->") else {
+                    break;
+                };
+                at = end + 3;
+            }
+            b'<' if text
+                .get(at + 1)
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || b"/!?".contains(byte)) =>
+            {
+                let Some(end) = tag_end(text, at + 1) else {
+                    break;
+                };
+                let name = text[at + 1..end]
+                    .split(|byte| byte.is_ascii_whitespace() || *byte == b'/')
+                    .next()
+                    .unwrap_or_default();
+                at = end + 1;
+                if let Some(raw) = RAW_ELEMENTS
+                    .iter()
+                    .find(|raw| name.eq_ignore_ascii_case(raw))
+                {
+                    let Some(close) = find(at, &[b"</", *raw].concat()) else {
+                        break;
+                    };
+                    at = close;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    literals
+}
+
+/// The offset of the `>` that closes the tag containing `from`, past quoted values.
+fn tag_end(text: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    let mut previous = b' ';
+    for (index, &byte) in text.iter().enumerate().skip(from) {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'>' => return Some(index),
+            None if previous == b'=' && matches!(byte, b'"' | b'\'') => quote = Some(byte),
+            None => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = byte;
+        }
+    }
+    None
 }
 
 impl Engine for Semgrep {
@@ -189,6 +438,25 @@ struct Location {
     offset: usize,
 }
 
+fn error_kind(error: &ScanError) -> &str {
+    error
+        .kind
+        .as_str()
+        .or_else(|| error.kind.as_array()?.first()?.as_str())
+        .unwrap_or("AnalysisError")
+}
+
+/// Where partial parsing stopped, as a 1-based line and UTF-8 byte column.
+fn partial_position(detail: &serde_json::Value) -> Option<(u64, u64)> {
+    let start = detail
+        .as_array()?
+        .get(1)?
+        .as_array()?
+        .first()?
+        .get("start")?;
+    Some((start.get("line")?.as_u64()?, start.get("col")?.as_u64()?))
+}
+
 fn literal_markup_hint(root: &Path, path: &Path, line: u64, column: u64) -> Option<String> {
     let text = std::fs::read_to_string(root.join(path)).ok()?;
     let line_index = usize::try_from(line.checked_sub(1)?).ok()?;
@@ -196,9 +464,16 @@ fn literal_markup_hint(root: &Path, path: &Path, line: u64, column: u64) -> Opti
     let source_line = text.lines().nth(line_index)?;
     // Semgrep reports columns as UTF-8 byte offsets, not characters.
     let rest = source_line.get(column_index..)?;
+    // reparse_literal_markup normally gets past these, so they remain only when it could not.
     match rest.chars().next()? {
-        '>' => Some("A literal `>` in text should be written as `&gt;`.".to_owned()),
-        '&' => Some("A literal `&` in text should be written as `&amp;`.".to_owned()),
+        '>' => Some(
+            "Semgrep stopped at a literal `>`, which HTML allows in text. Writing it as `&gt;` lets Semgrep parse the file."
+                .to_owned(),
+        ),
+        '&' => Some(
+            "Semgrep stopped at a literal `&`, which HTML allows in text. Writing it as `&amp;` lets Semgrep parse the file."
+                .to_owned(),
+        ),
         '<' => duplicate_closing_tag(&text, line_index, rest),
         _ => None,
     }
@@ -242,11 +517,7 @@ fn analysis_error_message(
         "Semgrep could not complete analysis".to_owned()
     };
     if kind == "PartialParsing" {
-        let position = detail
-            .as_array()
-            .and_then(|parts| parts.get(1)?.as_array()?.first()?.get("start"))
-            .and_then(|start| Some((start.get("line")?.as_u64()?, start.get("col")?.as_u64()?)));
-        if let Some((line, column)) = position {
+        if let Some((line, column)) = partial_position(detail) {
             message.push_str(&format!(
                 " Parsing stopped at line {line}, column {column}."
             ));
@@ -289,11 +560,8 @@ fn record_scan_errors(
     outcome: &mut Outcome,
 ) {
     for error in errors {
-        let kind = error
-            .kind
-            .as_str()
-            .or_else(|| error.kind.as_array()?.first()?.as_str())
-            .unwrap_or("AnalysisError");
+        let kind = error_kind(&error).to_owned();
+        let kind = kind.as_str();
         let path = error
             .path
             .and_then(|path| relative_path(root, &path))
@@ -434,8 +702,19 @@ fn record_findings(
     }
 }
 
+fn parse_scan(output: &Output) -> std::result::Result<Scan, String> {
+    serde_json::from_slice(&output.stdout).map_err(|_| {
+        format!(
+            "Semgrep returned missing or invalid JSON ({})",
+            output.status
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn normalize(
-    output: &Output,
+    scan: Scan,
+    failed: Option<ExitStatus>,
     root: &Path,
     batch: &[PathBuf],
     rules: &BTreeMap<&str, &Rule>,
@@ -443,27 +722,16 @@ fn normalize(
     tolerance: &Tolerance<'_>,
     outcome: &mut Outcome,
 ) {
-    let Ok(scan): std::result::Result<Scan, _> = serde_json::from_slice(&output.stdout) else {
-        fail(
-            outcome,
-            EngineName::Semgrep,
-            format!(
-                "Semgrep returned missing or invalid JSON ({})",
-                output.status
-            ),
-        );
-        return;
-    };
     let expected: BTreeSet<&Path> = batch.iter().map(PathBuf::as_path).collect();
     let mut state = ScanState {
-        batch_failed: !output.status.success() && scan.errors.is_empty(),
+        batch_failed: failed.is_some() && scan.errors.is_empty(),
         ..ScanState::default()
     };
-    if state.batch_failed {
+    if let Some(status) = failed.filter(|_| state.batch_failed) {
         fail(
             outcome,
             EngineName::Semgrep,
-            format!("Semgrep scan failed ({})", output.status),
+            format!("Semgrep scan failed ({status})"),
         );
     }
     record_scan_errors(
@@ -545,9 +813,10 @@ mod tests {
     fn hint_uses_byte_columns_after_multibyte_text() -> std::io::Result<()> {
         // Semgrep columns are 1-based UTF-8 byte offsets: the `>` is at byte 12.
         let hint = hint_for("<title>가 > 나</title>\n", 1, 12)?;
-        assert_eq!(
-            hint.as_deref(),
-            Some("A literal `>` in text should be written as `&gt;`.")
+        assert!(
+            hint.as_deref()
+                .is_some_and(|hint| hint.contains("literal `>`") && hint.contains("`&gt;`")),
+            "{hint:?}"
         );
         Ok(())
     }
@@ -555,11 +824,63 @@ mod tests {
     #[test]
     fn hint_for_ampersand_after_korean_text() -> std::io::Result<()> {
         let hint = hint_for("<th>대출일 & 예약일</th>\n", 1, 15)?;
-        assert_eq!(
-            hint.as_deref(),
-            Some("A literal `&` in text should be written as `&amp;`.")
+        assert!(
+            hint.as_deref()
+                .is_some_and(|hint| hint.contains("literal `&`") && hint.contains("`&amp;`")),
+            "{hint:?}"
         );
         Ok(())
+    }
+
+    /// The text with every literal `>` and `&` shown as `_`.
+    fn marked(text: &str) -> String {
+        let mut bytes = text.as_bytes().to_vec();
+        for offset in literal_markup(&bytes) {
+            bytes[offset] = b'_';
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn literal_markup_is_found_in_text_only() {
+        assert_eq!(
+            marked("<title>가 > 나 & 다</title>"),
+            "<title>가 _ 나 _ 다</title>"
+        );
+        assert_eq!(
+            marked(r#"<li th:text="${a}">>Science</li>"#),
+            r#"<li th:text="${a}">_Science</li>"#
+        );
+        for unchanged in [
+            r#"<p th:if="${a > b}" title = 'c > d & e'>x</p>"#,
+            "<!-- a > b & c --><!doctype html>",
+            "<script>if (a > b && c) {}</script><STYLE>a > b {}</STYLE>",
+            "<p title=\"unterminated > <b>x</b>",
+        ] {
+            assert_eq!(marked(unchanged), unchanged);
+        }
+        // An apostrophe in an unquoted value does not open a quoted one.
+        assert_eq!(marked("<p title=it's>a > b</p>"), "<p title=it's>a _ b</p>");
+        assert_eq!(marked("<p>1 < 2 > 0</p>"), "<p>1 < 2 _ 0</p>");
+    }
+
+    #[test]
+    fn character_references_are_recognized() {
+        for reference in ["&amp;", "&#39; x", "&#x27;"] {
+            assert!(character_reference(reference.as_bytes()), "{reference}");
+        }
+        for literal in ["& b", "&&", "&;", "&b c;", ">"] {
+            assert!(!character_reference(literal.as_bytes()), "{literal}");
+        }
+    }
+
+    #[test]
+    fn byte_offsets_stay_on_their_line() {
+        let text = "<html>\n<title>가 > 나</title>\n".as_bytes();
+        assert_eq!(byte_offset(text, 2, 12), Some(7 + 11));
+        assert_eq!(byte_offset(text, 1, 20), None);
+        assert_eq!(byte_offset(text, 9, 1), None);
+        assert_eq!(byte_offset(text, 0, 1), None);
     }
 
     #[test]

@@ -498,14 +498,59 @@ fn thymeleaf_partial_warning_preserves_incomplete_status_and_other_failures() {
 
 #[test]
 #[ignore = "requires the pinned Semgrep engine"]
-fn thymeleaf_partial_parsing_names_the_position_and_literal_markup() {
+fn thymeleaf_parses_past_literal_markup_in_text() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let path = "src/main/resources/templates/title.html";
     fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+    // HTML allows `>` and `&` in text, but Semgrep's parser stops at each one.
+    let template = concat!(
+        "<html>\n<head>\n<title>관리 > 상세 > 수정</title>\n</head>\n<body>\n",
+        "<li th:text=\"${name}\">>Science</li>\n",
+        "<th>대출일 & 예약일</th>\n",
+        "<a th:href=\"${@links.list()}\">Books</a>\n",
+        "</body>\n</html>\n",
+    );
+    fs::write(root.join(path), template).unwrap();
     fs::write(
-        root.join(path),
-        "<html>\n<head>\n<title>Admin > Detail</title>\n</head>\n<body></body>\n</html>\n",
+        root.join(".dornguard.yml"),
+        "version: 1\nprofiles: [thymeleaf]\n",
+    )
+    .unwrap();
+    let result = report(check(root).output().unwrap(), 1);
+    assert_eq!(result["complete"], true, "{result}");
+    assert_eq!(result["files_scanned"], 1, "{result}");
+    assert_eq!(result["failures"], serde_json::json!([]), "{result}");
+    let finding = &result["diagnostics"][0];
+    assert_eq!(finding["rule_id"], "thymeleaf.restricted-bean-access");
+    assert_eq!(finding["line"], 8, "{result}");
+    assert_eq!(finding["column"], 13, "{result}");
+    assert_eq!(
+        fs::read_to_string(root.join(path)).unwrap(),
+        template,
+        "the template itself is left as it was"
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Semgrep engine"]
+fn thymeleaf_parses_past_any_amount_of_literal_markup() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let templates = root.join("src/main/resources/templates");
+    fs::create_dir_all(&templates).unwrap();
+    let link = "<a th:href=\"${@links.list()}\">Books</a>";
+    // Semgrep stops at the first of these, and rejects the one-line file as a whole.
+    let lines = "<p>a > b & c</p>\n".repeat(20);
+    let one_line = "a > ".repeat(20);
+    fs::write(
+        templates.join("lines.html"),
+        format!("<html>\n<body>\n{lines}{link}\n</body>\n</html>\n"),
+    )
+    .unwrap();
+    fs::write(
+        templates.join("one-line.html"),
+        format!("<html>\n<body>\n<p>{one_line}</p>\n{link}\n</body>\n</html>\n"),
     )
     .unwrap();
     fs::write(
@@ -513,14 +558,17 @@ fn thymeleaf_partial_parsing_names_the_position_and_literal_markup() {
         "version: 1\nprofiles: [thymeleaf]\n",
     )
     .unwrap();
-    let result = report(check(root).output().unwrap(), 3);
-    let message = result["failures"][0]["message"].as_str().unwrap();
-    assert!(message.contains("line 3, column 14"), "{message}");
-    assert!(message.contains("`&gt;`"), "{message}");
-    assert!(
-        message.contains("thymeleaf_partial_parsing: warning"),
-        "{message}"
-    );
+    let result = report(check(root).output().unwrap(), 1);
+    assert_eq!(result["complete"], true, "{result}");
+    assert_eq!(result["files_scanned"], 2, "{result}");
+    let mut lines = result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    assert_eq!(lines, [4, 23], "{result}");
 }
 
 #[test]
@@ -532,7 +580,8 @@ fn thymeleaf_partial_parsing_names_a_duplicate_closing_tag() {
     fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
     fs::write(
         root.join(path),
-        "<html>\n<body>\n<p th:text=\"${name}\"></p>\n</body>\n</html>\n\n</html>\n",
+        // The literal `>` in the title is parsed past, and the real error still shows.
+        "<html>\n<title>메일 > 비밀번호</title>\n<body>\n<p th:text=\"${name}\"></p>\n</body>\n</html>\n\n</html>\n",
     )
     .unwrap();
     fs::write(
@@ -542,7 +591,7 @@ fn thymeleaf_partial_parsing_names_a_duplicate_closing_tag() {
     .unwrap();
     let result = report(check(root).output().unwrap(), 3);
     let message = result["failures"][0]["message"].as_str().unwrap();
-    assert!(message.contains("line 7, column 1"), "{message}");
+    assert!(message.contains("line 8, column 1"), "{message}");
     assert!(
         message.contains("`</html>` closes an element that is already closed"),
         "{message}"

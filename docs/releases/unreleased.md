@@ -9,6 +9,12 @@ starts a new draft. Add an entry here with every user-visible change. -->
   bytes, an address or a password, and an empty one is a different valid value,
   so returning it instead of null would hide the failure. Other arrays, such as
   `int[]` and `byte[][]`, are still reported.
+- A literal `>` or `&` in HTML text, such as `<title>Admin > Detail</title>`,
+  no longer leaves a template partially parsed. HTML allows both, but Semgrep's
+  parser stopped there, so the rest of the file went unchecked and the check
+  failed unless `thymeleaf_partial_parsing: warning` was set. DornGuard now
+  parses a copy with those characters blanked out, keeping line and column
+  numbers. The file itself is not changed.
 - Updated `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
   RUSTSEC-2026-0659.
 

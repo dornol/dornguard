@@ -74,7 +74,12 @@ when the server redirects. [CSP Level 3](https://www.w3.org/TR/CSP3/)
 
 ## Partial Thymeleaf parsing
 
-DornGuard reports Semgrep partial parsing as incomplete analysis. To let a
+Semgrep's HTML parser stops at a literal `>` or `&` in text, such as
+`<title>Admin > Detail</title>`, although HTML allows both. DornGuard parses
+a copy of such a file with every such character blanked out, keeping every line
+and column. The file itself is not changed.
+
+DornGuard reports any other Semgrep partial parsing as incomplete analysis. To let a
 project check exit successfully when the only analysis problems are partial
 parses for Thymeleaf rules, set the following option.
 
