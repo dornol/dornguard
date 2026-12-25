@@ -32,7 +32,8 @@ so the same rules apply and no `tsconfig.json` is read. The opt-in
 `typescript-review` profile adds `typescript.no-floating-promises`, which uses
 type information: it runs in a separate ESLint pass on the TypeScript files
 that a `tsconfig.json` project includes, with types from the project's
-installed dependencies, and notes how many files it skips. Declaration files
+installed dependencies, and notes how many files it skips. With `--changed`,
+a changed `tsconfig*.json` runs a full scan. Declaration files
 (`.d.ts`) are skipped, and the `format` rules do not check TypeScript. See
 [engine setup](engines.md) for where the parser comes from.
 It uses its own ESLint config

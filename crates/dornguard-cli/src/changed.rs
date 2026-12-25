@@ -10,6 +10,7 @@ use tokio::process::Command;
 #[derive(Default)]
 pub struct Changes {
     source_paths: BTreeSet<PathBuf>,
+    tsconfig: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,11 @@ impl Changes {
                 std::fs::read_to_string(root.join(path))
                     .map_or(true, |source| source.contains("persistence"))
             })
+    }
+
+    /// A `tsconfig*.json` decides which files typed rules cover and how types resolve.
+    pub fn tsconfig_changed(&self) -> bool {
+        self.tsconfig
     }
 
     pub fn java_scope_changed(&self) -> bool {
@@ -99,6 +105,10 @@ pub async fn discover(
             {
                 bail!("Policy or build input changed: {}", path.display());
             }
+            changes.tsconfig |= path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("tsconfig") && name.ends_with(".json"));
             if SourceLanguage::of(path).is_some() {
                 changes.source_paths.insert(path.to_path_buf());
             }
@@ -264,7 +274,12 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .into_diagnostic()
         .wrap_err("Could not run Git")?;
     if !output.status.success() {
-        bail!("Could not compare the Git working tree with HEAD");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("Git failed ({})", output.status);
+        }
+        bail!("Git failed ({}): {detail}", output.status);
     }
     Ok(output.stdout)
 }

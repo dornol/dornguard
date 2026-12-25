@@ -828,4 +828,14 @@ class Shorthand {
             (11, "kotlin.not-null-assertion".to_owned()),
         ]
     );
+
+    let source = fs::read_to_string(root.join(file)).unwrap().replace(
+        "    fun label(",
+        "    // dornguard-ignore kotlin.not-null-assertion -- Checked by the caller\n    fun label(",
+    );
+    fs::write(root.join(file), source).unwrap();
+    assert_eq!(
+        findings("kotlin-review"),
+        [(9, "kotlin.unmanaged-coroutine-scope".to_owned())]
+    );
 }

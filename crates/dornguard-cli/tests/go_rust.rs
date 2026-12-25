@@ -72,6 +72,23 @@ fn go_profile_reports_go_vet_findings_with_their_analyzer() {
 
 #[test]
 #[ignore = "requires Go 1.22 or later on PATH"]
+fn a_comment_suppresses_a_go_finding() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write(root, ".dornguard.yml", "version: 1\nprofiles: [go]\n");
+    write(root, "go.mod", "module example.com/vetted\n\ngo 1.22\n");
+    write(
+        root,
+        "main.go",
+        "package main\n\nimport \"fmt\"\n\nfunc main() {\n\t// dornguard-ignore go.vet -- Deliberate output\n\tfmt.Printf(\"%d\\n\", \"a\")\n}\n",
+    );
+    let result = report(check(root).output().unwrap(), 0);
+    assert_eq!(result["suppressed_count"], 1, "{result}");
+    assert_eq!(findings(&result), [], "{result}");
+}
+
+#[test]
+#[ignore = "requires Go 1.22 or later on PATH"]
 fn go_build_errors_are_engine_errors() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

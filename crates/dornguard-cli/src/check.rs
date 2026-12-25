@@ -72,6 +72,7 @@ struct Features {
     jpa: bool,
     jspecify: bool,
     kotlin: bool,
+    typescript_types: bool,
 }
 
 fn scope_features(
@@ -89,6 +90,7 @@ fn scope_features(
     // scope: it reports changed handlers, and a full check covers the rest.
     let mut jpa = has(rules, JPA_RESPONSE_RULE);
     let mut jspecify = has(rules, "java.jspecify-null-marked");
+    let mut typescript_types = rules.iter().any(|rule| rule.uses_type_information());
     for module_name in config.modules.keys() {
         let resolved = registry.resolve(config, Some(module_name), profiles)?;
         let module_rules = resolved.iter().collect::<Vec<_>>();
@@ -101,6 +103,7 @@ fn scope_features(
         }
         jpa |= has(&module_rules, JPA_RESPONSE_RULE);
         jspecify |= has(&module_rules, "java.jspecify-null-marked");
+        typescript_types |= module_rules.iter().any(|rule| rule.uses_type_information());
     }
     let kotlin = registry.kotlin_profile_enabled(config, None, profiles)?
         || rules.iter().any(|rule| rule.enables_kotlin());
@@ -108,6 +111,7 @@ fn scope_features(
         jpa,
         jspecify,
         kotlin,
+        typescript_types,
     })
 }
 
@@ -127,6 +131,10 @@ async fn changes_in_scope(
         Ok(changes) if features.jpa && changes.may_change_entities(root) => (
             None,
             Some("A Java change may affect JPA response types in unchanged controllers".to_owned()),
+        ),
+        Ok(changes) if features.typescript_types && changes.tsconfig_changed() => (
+            None,
+            Some("A tsconfig.json changed, which may affect unchanged TypeScript files".to_owned()),
         ),
         Ok(changes) => (Some(changes), None),
         Err(error) => (None, Some(error.to_string())),

@@ -38,11 +38,13 @@ pub fn apply(root: &Path, config: &[Ignore], active_rules: &BTreeSet<&str>, outc
         let language = SourceLanguage::of(path);
         if !matches!(
             diagnostic.engine,
-            EngineName::Semgrep | EngineName::Pmd | EngineName::Builtin
-        ) || !matches!(
-            language,
-            Some(SourceLanguage::Java | SourceLanguage::Html | SourceLanguage::Template)
-        ) {
+            EngineName::Semgrep
+                | EngineName::Pmd
+                | EngineName::Eslint
+                | EngineName::GoVet
+                | EngineName::Builtin
+        ) || !language.is_some_and(supports_comments)
+        {
             return true;
         }
         let directives = files
@@ -81,12 +83,7 @@ pub fn apply(root: &Path, config: &[Ignore], active_rules: &BTreeSet<&str>, outc
     for path in outcome
         .scanned_files
         .iter()
-        .filter(|path| {
-            matches!(
-                SourceLanguage::of(path),
-                Some(SourceLanguage::Java | SourceLanguage::Html | SourceLanguage::Template)
-            )
-        })
+        .filter(|path| SourceLanguage::of(path).is_some_and(supports_comments))
         .cloned()
         .collect::<Vec<_>>()
     {
@@ -120,6 +117,22 @@ pub fn apply(root: &Path, config: &[Ignore], active_rules: &BTreeSet<&str>, outc
     }
 }
 
+/// Languages whose findings a `dornguard-ignore` comment can exempt. Rust uses
+/// `#[allow]`, and JSP findings need an `ignore` entry.
+pub(crate) const COMMENT_LANGUAGES: [SourceLanguage; 7] = [
+    SourceLanguage::Java,
+    SourceLanguage::Kotlin,
+    SourceLanguage::Html,
+    SourceLanguage::Template,
+    SourceLanguage::Javascript,
+    SourceLanguage::Typescript,
+    SourceLanguage::Go,
+];
+
+fn supports_comments(language: SourceLanguage) -> bool {
+    COMMENT_LANGUAGES.contains(&language)
+}
+
 fn read_directives(path: &Path) -> BTreeMap<usize, String> {
     let Ok(source) = fs::read_to_string(path) else {
         return BTreeMap::new();
@@ -128,15 +141,15 @@ fn read_directives(path: &Path) -> BTreeMap<usize, String> {
     if !source.contains("dornguard-ignore") {
         return directives;
     }
-    if matches!(
-        SourceLanguage::of(path),
-        Some(SourceLanguage::Html | SourceLanguage::Template)
-    ) {
+    let Some(language) = SourceLanguage::of(path) else {
+        return directives;
+    };
+    if matches!(language, SourceLanguage::Html | SourceLanguage::Template) {
         return html_directives(&source);
     }
-    let mut context = JavaContext::Code;
+    let mut lexer = Lexer::new(language);
     for (index, line) in source.lines().enumerate() {
-        if matches!(context, JavaContext::Code)
+        if lexer.in_code()
             && let Some(rule) = line
                 .trim_start()
                 .strip_prefix("//")
@@ -144,7 +157,7 @@ fn read_directives(path: &Path) -> BTreeMap<usize, String> {
         {
             directives.insert(index + 2, rule.to_owned());
         }
-        context = context.after(line.as_bytes());
+        lexer.read_line(line.as_bytes());
     }
     directives
 }
@@ -217,35 +230,148 @@ fn html_directives(source: &str) -> BTreeMap<usize, String> {
     tokenizer.sink.directives.into_inner()
 }
 
-#[derive(Clone, Copy)]
-enum JavaContext {
-    Code,
+/// What the current position is inside of, outside plain code.
+#[derive(Clone, Copy, PartialEq)]
+enum Context {
     BlockComment,
-    TextBlock,
-    Quoted(u8),
+    /// A string that can span lines, up to this delimiter.
+    Multiline(&'static [u8]),
+    /// `${...}` in a multiline string, with the number of braces open inside it.
+    Interpolation(usize),
 }
 
-impl JavaContext {
-    fn after(mut self, mut line: &[u8]) -> Self {
-        while !line.is_empty() {
-            (self, line) = match (self, line) {
-                (Self::Code, [b'/', b'/', ..]) => return Self::Code,
-                (Self::Code, [b'/', b'*', rest @ ..]) => (Self::BlockComment, rest),
-                (Self::Code, [b'"', b'"', b'"', rest @ ..]) => (Self::TextBlock, rest),
-                (Self::Code, [quote @ (b'"' | b'\''), rest @ ..]) => (Self::Quoted(*quote), rest),
-                (Self::BlockComment, [b'*', b'/', rest @ ..]) => (Self::Code, rest),
-                (Self::TextBlock, [b'"', b'"', b'"', rest @ ..]) => (Self::Code, rest),
-                (Self::TextBlock | Self::Quoted(_), [b'\\', _, rest @ ..]) => (self, rest),
-                (Self::Quoted(quote), [byte, rest @ ..]) if *byte == quote => (Self::Code, rest),
-                (_, [_, rest @ ..]) => (self, rest),
-                (_, []) => break,
-            };
-        }
-        match self {
-            Self::Quoted(_) => Self::Code,
-            _ => self,
+/// Tracks comments and strings that span lines, to tell a comment line from text that
+/// only looks like one.
+struct Lexer {
+    language: SourceLanguage,
+    contexts: Vec<Context>,
+}
+
+impl Lexer {
+    fn new(language: SourceLanguage) -> Self {
+        Self {
+            language,
+            contexts: Vec::new(),
         }
     }
+
+    fn in_code(&self) -> bool {
+        matches!(self.contexts.last(), None | Some(Context::Interpolation(_)))
+    }
+
+    fn multiline_delimiter(&self) -> &'static [u8] {
+        match self.language {
+            SourceLanguage::Javascript | SourceLanguage::Typescript | SourceLanguage::Go => b"`",
+            _ => b"\"\"\"",
+        }
+    }
+
+    fn read_line(&mut self, line: &[u8]) {
+        let script = matches!(
+            self.language,
+            SourceLanguage::Javascript | SourceLanguage::Typescript
+        );
+        let kotlin = self.language == SourceLanguage::Kotlin;
+        // Go raw strings and Kotlin raw strings have no escapes.
+        let escapes = script || self.language == SourceLanguage::Java;
+        let delimiter = self.multiline_delimiter();
+        let mut at = 0;
+        while at < line.len() {
+            let rest = &line[at..];
+            at += match self.contexts.last_mut() {
+                Some(Context::BlockComment) if rest.starts_with(b"*/") => {
+                    self.contexts.pop();
+                    2
+                }
+                Some(Context::BlockComment) if kotlin && rest.starts_with(b"/*") => {
+                    self.contexts.push(Context::BlockComment);
+                    2
+                }
+                Some(Context::BlockComment) => 1,
+                Some(Context::Multiline(end)) if rest.starts_with(end) => {
+                    let length = end.len();
+                    self.contexts.pop();
+                    length
+                }
+                Some(Context::Multiline(_)) if escapes && rest[0] == b'\\' => 2,
+                Some(Context::Multiline(_)) if (script || kotlin) && rest.starts_with(b"${") => {
+                    self.contexts.push(Context::Interpolation(0));
+                    2
+                }
+                Some(Context::Multiline(_)) => 1,
+                Some(Context::Interpolation(0)) if rest[0] == b'}' => {
+                    self.contexts.pop();
+                    1
+                }
+                Some(Context::Interpolation(depth)) if rest[0] == b'}' => {
+                    *depth -= 1;
+                    1
+                }
+                Some(Context::Interpolation(depth)) if rest[0] == b'{' => {
+                    *depth += 1;
+                    1
+                }
+                None | Some(Context::Interpolation(_)) => {
+                    if rest.starts_with(b"//") {
+                        return;
+                    } else if rest.starts_with(b"/*") {
+                        self.contexts.push(Context::BlockComment);
+                        2
+                    } else if rest.starts_with(delimiter) {
+                        self.contexts.push(Context::Multiline(delimiter));
+                        delimiter.len()
+                    } else if matches!(rest[0], b'"' | b'\'') {
+                        quoted_length(rest)
+                    } else if script && rest[0] == b'/' && starts_regex(&line[..at]) {
+                        regex_length(rest)
+                    } else {
+                        1
+                    }
+                }
+            };
+        }
+    }
+}
+
+/// The length of a quoted literal, which ends with its line at the latest.
+fn quoted_length(text: &[u8]) -> usize {
+    let mut at = 1;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 2,
+            byte if byte == text[0] => return at + 1,
+            _ => at += 1,
+        }
+    }
+    text.len()
+}
+
+/// Whether a `/` after `before` starts a regular expression rather than a division.
+fn starts_regex(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    before
+        .last()
+        .is_none_or(|byte| b"(,=:[!&|?{;+-*%~^>".contains(byte))
+        || [&b"return"[..], b"typeof", b"case"]
+            .iter()
+            .any(|word| before.ends_with(word))
+}
+
+/// The length of a regular expression literal, or 1 if none ends on this line.
+fn regex_length(text: &[u8]) -> usize {
+    let mut class = false;
+    let mut at = 1;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return at + 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    1
 }
 
 #[cfg(test)]
@@ -280,6 +406,47 @@ System.out.println(result);
             directive_rule(" dornguard-ignore java.stdout-usage --   "),
             None
         );
+    }
+
+    fn directive_lines(name: &str, source: &str) -> Vec<usize> {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(name);
+        fs::write(&path, source).unwrap();
+        // A directive exempts the line after it.
+        read_directives(&path).keys().map(|line| line - 1).collect()
+    }
+
+    const DIRECTIVE: &str = "// dornguard-ignore some.rule -- Reviewed";
+
+    #[test]
+    fn kotlin_directives_skip_nested_comments_and_raw_strings() {
+        let source = format!(
+            "/* /* nested */\n{DIRECTIVE}\n*/\nval a = \"\"\"\n{DIRECTIVE}\n\\\"\"\"\n{DIRECTIVE}\nval b = \"\"\"${{f(\"\"\"x\"\"\")}}\n{DIRECTIVE}\n\"\"\"\n{DIRECTIVE}\n"
+        );
+        assert_eq!(directive_lines("A.kt", &source), [7, 11]);
+    }
+
+    #[test]
+    fn script_directives_skip_templates_and_regular_expressions() {
+        let source = format!(
+            "const t = `a ${{x ? `b//` : {{}}}}\n{DIRECTIVE}\n`;\nconst r = /[/`]\"/.test(s) || a / b;\n{DIRECTIVE}\nconst g = s.match(/\\/*`/);\n{DIRECTIVE}\nconst e = `\\``;\n  {DIRECTIVE}\n"
+        );
+        for name in ["a.js", "a.ts", "a.tsx"] {
+            assert_eq!(directive_lines(name, &source), [5, 7, 9], "{name}");
+        }
+    }
+
+    #[test]
+    fn go_directives_skip_raw_strings_without_escapes() {
+        let source =
+            format!("var a = `\n{DIRECTIVE}\n\\`\n{DIRECTIVE}\nvar b = '`'\n{DIRECTIVE}\n");
+        assert_eq!(directive_lines("a.go", &source), [4, 6]);
+    }
+
+    #[test]
+    fn rust_and_jsp_have_no_comment_directives() {
+        assert!(!supports_comments(SourceLanguage::Rust));
+        assert!(!supports_comments(SourceLanguage::Jsp));
     }
 
     fn scan_with_directive(rule: &str, active: &[&str]) -> Outcome {

@@ -2,7 +2,7 @@
 use std::fs;
 
 mod common;
-use common::{check, project, report};
+use common::{check, commit_fixture, project, report};
 
 #[test]
 #[ignore = "requires ESLint 9 or 10 on PATH"]
@@ -390,4 +390,67 @@ fn typescript_without_a_parser_is_an_engine_error() {
     assert_eq!(result["complete"], false, "{result}");
     let message = result["failures"][0]["message"].as_str().unwrap();
     assert!(message.contains("@typescript-eslint/parser"), "{result}");
+}
+
+#[test]
+#[ignore = "requires ESLint 9 or 10 on PATH"]
+fn a_comment_suppresses_a_javascript_finding() {
+    let project = project("class Unused {}\n");
+    let root = project.path();
+    fs::remove_file(root.join("src/Example.java")).unwrap();
+    fs::write(
+        root.join(".dornguard.yml"),
+        "version: 1\nprofiles: [javascript]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app.js"),
+        "// dornguard-ignore javascript.no-eval -- Constant input\neval(\"1\");\neval(\"2\");\n// dornguard-ignore javascript.no-eval -- Obsolete\n",
+    )
+    .unwrap();
+    let result = report(check(root).output().unwrap(), 0);
+    assert_eq!(result["suppressed_count"], 1, "{result}");
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["diagnostics"][0]["line"], 3, "{result}");
+    assert!(
+        result["analysis_notes"]
+            .to_string()
+            .contains("comment for javascript.no-eval at src/app.js:4"),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js and the managed ESLint with typescript-eslint"]
+fn a_changed_tsconfig_rechecks_unchanged_typescript() {
+    let project = project("class Unused {}\n");
+    let root = project.path();
+    fs::remove_file(root.join("src/Example.java")).unwrap();
+    let config = root.join(".dornguard.yml");
+    fs::write(&config, "version: 1\nprofiles: [typescript-review]\n").unwrap();
+    fs::write(root.join("tsconfig.json"), r#"{"include": ["other"]}"#).unwrap();
+    fs::write(
+        root.join("src/app.ts"),
+        "async function save(): Promise<void> {}\nsave();\n",
+    )
+    .unwrap();
+    commit_fixture(root);
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions": {"target": "es2022"}, "include": ["src"]}"#,
+    )
+    .unwrap();
+    let result = report(check(root).arg("--changed").output().unwrap(), 0);
+    assert_eq!(result["scope"], "full", "{result}");
+    assert!(
+        result["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("tsconfig.json"),
+        "{result}"
+    );
+    assert_eq!(
+        result["diagnostics"][0]["rule_id"], "typescript.no-floating-promises",
+        "{result}"
+    );
 }

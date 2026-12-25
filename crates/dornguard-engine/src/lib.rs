@@ -39,10 +39,10 @@ pub use semgrep::Semgrep;
 
 pub const SEMGREP_VERSION: &str = "1.182.0";
 pub const PMD_VERSION: &str = "7.29.0";
-/// The ESLint release `engines install eslint` installs. Any 9.x or 10.x already
-/// on the project or `PATH` is also accepted.
 /// The OSV-Scanner release `engines install osv-scanner` installs.
 pub const OSV_SCANNER_VERSION: &str = "2.7.0";
+/// The ESLint release `engines install eslint` installs. Any 9.x or 10.x already
+/// on the project or `PATH` is also accepted.
 pub const ESLINT_INSTALL_VERSION: &str = "10.14.0";
 
 #[derive(Clone, Copy)]

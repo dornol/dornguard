@@ -6,6 +6,7 @@ use miette::{IntoDiagnostic, Result};
 use serde_json::{Value, json};
 
 use crate::cli::TextOrJson;
+use crate::suppressions::COMMENT_LANGUAGES;
 
 pub(crate) fn explain(registry: &Registry, ids: &[String], format: TextOrJson) -> Result<()> {
     let rules = ids
@@ -71,7 +72,9 @@ pub(crate) fn suppression(rule: &Rule) -> String {
             id.as_str(),
             OPEN_IN_VIEW_RULE | "java.jspecify-null-marked" | "flyway.changed-versioned-migration"
         )
-        && !id.starts_with("jsp.");
+        && COMMENT_LANGUAGES
+            .into_iter()
+            .any(|language| rule.applies_to(language));
     if id.starts_with("rust.") {
         format!(
             "#[allow(<lint>, reason = \"<why the code is correct>\")] on the item, using the lint named in the finding, or {entry}"

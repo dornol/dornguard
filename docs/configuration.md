@@ -188,8 +188,8 @@ files and reports analysis failures. Use `exclude` when source checks
 should skip the files altogether. Organization policy checks run
 independently of local ignores.
 
-To exempt a Java source finding at a specific statement, put a standalone
-comment immediately before the line the diagnostic reports. The comment
+To exempt a Java, Kotlin, JavaScript, TypeScript or Go finding at a specific
+statement, put a standalone `//` comment immediately before the line the diagnostic reports. The comment
 must name the rule and include a reason.
 
 ```java
@@ -199,7 +199,8 @@ System.out.println(result);
 
 Each comment exempts one finding for the named rule on the next line.
 Move the comment with the code. HTML and Thymeleaf accept the same directive
-in a standalone HTML comment.
+in a standalone HTML comment. For Rust, use `#[allow(..., reason = "...")]`.
+For JSP findings, and inside JSX markup where `//` is text, use an `ignore` entry.
 
 ```html
 <!-- dornguard-ignore thymeleaf.unescaped-output -- Reviewed server-side sanitization -->
