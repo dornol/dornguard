@@ -1,6 +1,6 @@
 # Releases
 
-See the [v0.0.9 release notes](releases/v0.0.9.md) for upgrade details.
+See the [v0.0.10 release notes](releases/v0.0.10.md) for upgrade details.
 
 The [release workflow](../.github/workflows/release.yml) builds
 archives for Linux x86-64 (AMD64), Linux ARM64 and macOS ARM64. Each
@@ -21,7 +21,7 @@ The script reuses a supported Python with `venv` and `ensurepip` and an
 existing JDK 21 or later. It ends by running `dornguard doctor`.
 
 ```sh
-sh scripts/install.sh v0.0.9 --with-deps
+sh scripts/install.sh v0.0.10 --with-deps
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -31,7 +31,7 @@ For local installation from source, use
 
 ## Report format
 
-DornGuard v0.0.3 through v0.0.9 emit JSON check report version 3. The v0.0.2
+DornGuard v0.0.3 through v0.0.10 emit JSON check report version 3. The v0.0.2
 archive emits version 2. Project configuration remains version 1.
 
 Version 3 uses one-based lines and UTF-16 columns in text, JSON, and SARIF.
@@ -66,7 +66,7 @@ reports one finding per package edge for `architecture.package-cycle` and one
 per class for forbidden dependencies, and v0.0.8 groups by cause as described
 under [How findings are counted](architecture.md#how-findings-are-counted).
 Baselines and `ignore` entries recorded for the individual dependencies still match.
-The v0.0.6 through v0.0.9 runners use protocol 5, which adds the `cycles` rule option for
+The v0.0.6 through v0.0.10 runners use protocol 5, which adds the `cycles` rule option for
 `architecture.package-cycle`. The v0.0.4 and v0.0.5 runners use protocol 4.
 Version 0.0.7 adds `confidence` to each diagnostic. Version 0.0.8 adds optional
 `occurrences` and `examples` to grouped diagnostics.
